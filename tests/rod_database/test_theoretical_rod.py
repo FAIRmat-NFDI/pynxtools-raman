@@ -41,19 +41,12 @@ def theoretical_rod(tmp_path):
     return file
 
 
-def test_theoretical_rod_leaves_config_file_alone(theoretical_rod):
-    reader = RamanReader()
-
-    reader.handle_rod_file(str(theoretical_rod))
-
-    assert reader.config_file is None
-    assert reader._active_parser is None
-
-
 def test_theoretical_rod_is_skipped_without_error(theoretical_rod, caplog):
+    """The file gives no entry, so nothing is written, not even the config constants."""
     reader = RamanReader()
 
     output = reader.read(file_paths=(str(theoretical_rod),))
 
     assert "Theoretical Raman data .rod file found" in caplog.text
-    assert dict(output) == {"/@default": "entry"}
+    assert reader.parsed == {}
+    assert dict(output) == {}

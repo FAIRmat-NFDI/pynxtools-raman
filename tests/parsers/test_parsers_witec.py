@@ -19,74 +19,100 @@
 
 from pathlib import Path
 
+import numpy as np
 import pytest
+from pynxtools.dataconverter.readers.parsers.parsed_data import ParsedData
+from pynxtools.dataconverter.readers.parsers.probe import FileProbe
 
-from pynxtools_raman.parsers.witec import WitecParser
+from pynxtools_raman.parsers.witec import WitecParser, raman_shift
 
 WITEC_FIXTURE = (
     Path(__file__).parents[1] / "data" / "witec" / "Si-wafer-Raman-Spectrum-1.txt"
 )
 ROD_FIXTURE = Path(__file__).parents[1] / "data" / "rod" / "rod_file_1000679.rod"
+LASER_KEY = "/ENTRY/instrument/beam_incident/wavelength"
 
 
-class TestWitecParserMatchesFile:
-    def test_matches_real_witec_fixture(self):
-        assert WitecParser.is_mainfile(WITEC_FIXTURE) is True
-
-    def test_does_not_match_rod_fixture(self):
-        assert WitecParser.is_mainfile(ROD_FIXTURE) is False
-
-    def test_does_not_match_nonexistent_file(self, tmp_path):
-        assert WitecParser.is_mainfile(tmp_path / "does_not_exist.txt") is False
+@pytest.fixture(scope="module")
+def witec_entry() -> ParsedData:
+    """Read the WITec example file once and return its one entry."""
+    parser = WitecParser()
+    parser.parse(FileProbe.from_path(WITEC_FIXTURE))
+    return parser.data["entry"]
 
 
-class TestWitecParserParse:
-    """WitecParser._parse against the real shipped fixture."""
-
-    @pytest.fixture(scope="class")
-    def parsed(self) -> WitecParser:
-        parser = WitecParser()
-        parser.parse(WITEC_FIXTURE)
-        return parser
-
-    def test_data_arrays_are_extracted(self, parsed):
-        assert len(parsed.data["data/x_values"]) == len(parsed.data["data/y_values"])
-        assert len(parsed.data["data/x_values"]) > 0
-        assert all(isinstance(v, float) for v in parsed.data["data/x_values"][:5])
-
-    def test_header_fields_land_in_attrs(self, parsed):
-        assert parsed.attrs["XAxisUnit"] == "nm"
-        assert parsed.attrs["PositionUnit"] == "µm"
-        assert parsed.attrs["SizeX"] == "1"
-
-    def test_data_unit_is_normalized(self, parsed):
-        # The raw header value is "CCD cts", not a valid unit string on its own.
-        assert parsed.attrs["DataUnit"] == "counts"
-
-    def test_header_fields_start_out_unused(self, parsed):
-        # Nothing has consumed them via the config file yet at this point.
-        assert parsed.unused_attrs["PositionX"] == "2.3283064365387E-8"
-        assert "data/x_values" not in parsed.unused_attrs
+@pytest.mark.parametrize(
+    "file, accepted",
+    [
+        pytest.param(WITEC_FIXTURE, True, id="witec-file"),
+        pytest.param(ROD_FIXTURE, False, id="rod-file"),
+    ],
+)
+def test_witec_parser_accepts_only_witec_files(file, accepted):
+    """WitecParser accepts the WITec example and turns down the .rod example."""
+    assert bool(WitecParser.match(FileProbe.from_path(file))) is accepted
 
 
-class TestWitecParserPostProcess:
-    def test_zero_shift_when_measured_equals_laser_wavelength(self):
-        parser = WitecParser()
-        parser.data = {"data/x_values": [500.0]}
+def test_witec_parser_rejects_other_text_files(tmp_path):
+    """A .txt file without [Header] and [Data] is not read, and the reason says why."""
+    file = tmp_path / "notes.txt"
+    file.write_text("just some random text\n", encoding="utf-8")
+    result = WitecParser.match(FileProbe.from_path(file))
+    assert not result
+    assert "expected format" in result.reason
 
-        parser.post_process(
-            eln_data={"/ENTRY[entry]/instrument/beam_incident/wavelength": 500.0}
-        )
 
-        assert parser.data["data/x_values_raman"] == pytest.approx([0.0], abs=1e-9)
+def test_data_arrays_are_extracted(witec_entry):
+    """The [Data] section gives two arrays of the same length."""
+    x_values = witec_entry.data["data/x_values"]
+    y_values = witec_entry.data["data/y_values"]
+    assert isinstance(x_values, np.ndarray)
+    assert len(x_values) == len(y_values) > 0
 
-    def test_raman_shift_is_computed_from_wavelength(self):
-        parser = WitecParser()
-        parser.data = {"data/x_values": [550.0]}
 
-        parser.post_process(
-            eln_data={"/ENTRY[entry]/instrument/beam_incident/wavelength": 500.0}
-        )
+def test_header_fields_land_in_metadata(witec_entry):
+    """The [Header] section gives the metadata, as text."""
+    assert witec_entry.metadata["XAxisUnit"] == "nm"
+    assert witec_entry.metadata["PositionUnit"] == "µm"
+    assert witec_entry.metadata["SizeX"] == "1"
 
-        expected = -(1e7 / 550.0 - 1e7 / 500.0)
-        assert parser.data["data/x_values_raman"] == pytest.approx([expected])
+
+def test_data_unit_is_normalized(witec_entry):
+    """The header value "CCD cts" is not a unit, so it becomes "counts"."""
+    assert witec_entry.metadata["DataUnit"] == "counts"
+
+
+def test_header_fields_start_out_unused(witec_entry):
+    """No config file has used the header fields yet."""
+    assert "PositionX" in witec_entry.unused_metadata
+
+
+@pytest.mark.parametrize(
+    "measured, expected",
+    [
+        pytest.param(500.0, 0.0, id="same-as-laser"),
+        pytest.param(550.0, -(1e7 / 550.0 - 1e7 / 500.0), id="longer-wavelength"),
+    ],
+)
+def test_raman_shift(measured, expected):
+    """The Raman shift is 1e7 / laser wavelength - 1e7 / measured wavelength."""
+    shift = raman_shift(500.0, np.array([measured]))
+    assert shift == pytest.approx([expected], abs=1e-9)
+
+
+def test_post_process_adds_the_raman_shift_axis():
+    """post_process uses the laser wavelength from the ELN file."""
+    parser = WitecParser()
+    parser.data["entry"] = ParsedData(data={"data/x_values": np.array([550.0])})
+    parser.post_process(eln_data={LASER_KEY: 500.0})
+    expected = -(1e7 / 550.0 - 1e7 / 500.0)
+    assert parser.data["entry"].data["data/x_values_raman"] == pytest.approx([expected])
+
+
+def test_post_process_without_laser_wavelength_warns(caplog):
+    """Without a laser wavelength there is no Raman shift axis, and a warning."""
+    parser = WitecParser()
+    parser.data["entry"] = ParsedData(data={"data/x_values": np.array([550.0])})
+    parser.post_process(eln_data={})
+    assert "data/x_values_raman" not in parser.data["entry"].data
+    assert "has no laser wavelength" in caplog.text

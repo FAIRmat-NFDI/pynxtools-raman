@@ -24,4 +24,4 @@ Not every CIF key in a `.rod` file is mapped by `config_file_rod.json` — some 
 
 ### Theoretical spectra are skipped
 
-Some `.rod` records contain a theoretical (calculated) spectrum instead of a measured one. `RodParser` detects this and `RamanReader` aborts the conversion for that file with a warning, rather than writing a file that looks like it contains measured data.
+Some `.rod` records contain a theoretical (calculated) spectrum instead of a measured one. `RodParser` detects this and skips the file with a warning. No entry is written for it, rather than a file that looks like it contains measured data.

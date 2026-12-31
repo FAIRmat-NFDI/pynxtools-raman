@@ -76,7 +76,7 @@ The same pattern works for `@eln`/`@data` sources too. This is the mechanism to 
 
 ## Point a parser at a different config file
 
-`RodParser` and `WitecParser` each hardcode their own default config file (see [Learn > The WITec and ROD parsers](../learn/readers.md)). If you're experimenting with a modified config file, pass it explicitly on the command line using the `-c` flag. It takes precedence over the default:
+`RodParser` and `WitecParser` each have their own default config file (see [Learn > Reader architecture](../learn/architecture.md#one-reader-with-two-file-parsers)). If you're experimenting with a modified config file, pass it on the command line with the `-c` flag, or add it as a `.json` input file. It takes precedence over the default:
 
 ```shell
 pynx convert examples/witec/txt/eln_data.yaml examples/witec/txt/Si-wafer-Raman-Spectrum-1.txt -c my_custom_config.json --reader raman --nxdl NXraman --output test.nxs

@@ -15,114 +15,106 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Direct unit tests for RamanReader's @attrs:/@data: split and file-format
-guard behavior, as opposed to tests/test_reader.py's end-to-end conversion test.
-"""
+"""Tests for how RamanReader uses the file parsers of pynxtools, as opposed
+to tests/test_reader.py's end-to-end conversion test."""
 
+import shutil
 from pathlib import Path
 
 import pytest
+from pynxtools.dataconverter.readers.parsers.registry import UnsupportedFileError
+from pynxtools.dataconverter.template import Template
 
 from pynxtools_raman.reader import RamanReader
 
-ROD_FIXTURE = Path(__file__).parent / "data" / "rod" / "rod_file_1000679.rod"
-WITEC_FIXTURE = (
-    Path(__file__).parent / "data" / "witec" / "Si-wafer-Raman-Spectrum-1.txt"
+DATA = Path(__file__).parent / "data"
+ROD_FILE = DATA / "rod" / "rod_file_1000679.rod"
+WITEC_FILE = DATA / "witec" / "Si-wafer-Raman-Spectrum-1.txt"
+WITEC_ELN = DATA / "witec" / "eln_data.yaml"
+UNUSED_ROD = "/ENTRY[entry]/COLLECTION[unused_rod_keys]"
+
+
+def read(*files: Path, **kwargs) -> Template:
+    """Read the files with the raman reader and return the filled template."""
+    return RamanReader().read(
+        template=Template(), file_paths=tuple(str(file) for file in files), **kwargs
+    )
+
+
+def test_rod_id_is_written_as_text():
+    """The ROD id 1000679 is written as it is, not as 1000679.0."""
+    template = read(ROD_FILE)
+    assert template["/ENTRY[entry]/identifierNAME[identifier_entry]"] == "1000679"
+
+
+@pytest.mark.parametrize(
+    "key, written",
+    [
+        pytest.param("_rod_data_source.file", True, id="unused-file-key"),
+        pytest.param("_rod_database.code", False, id="used-by-the-config"),
+        pytest.param("_publ_author_name", False, id="used-for-the-citation"),
+    ],
 )
+def test_unused_rod_keys_are_kept(key, written):
+    """Keys of the .rod file that nothing used go into the unused_rod_keys group."""
+    template = read(ROD_FILE)
+    assert (template.get(f"{UNUSED_ROD}/{key}") is not None) is written
 
 
-class TestGetAttr:
-    def test_resolves_from_attrs_and_consumes_missing_meta_data(self):
-        reader = RamanReader()
-        reader.attrs = {"foo": "1.5"}
-        reader.missing_meta_data = {"foo": "1.5"}
-
-        value = reader.get_attr("/ENTRY[entry]/SAMPLE[sample]/foo", "foo")
-
-        assert value == pytest.approx(1.5)
-        assert "foo" not in reader.missing_meta_data
-
-    def test_space_group_under_sample_stays_a_string(self):
-        reader = RamanReader()
-        reader.attrs = {"_space_group_IT_number": "62"}
-        reader.missing_meta_data = {}
-
-        value = reader.get_attr(
-            "/ENTRY[entry]/SAMPLE[sample]/space_group", "_space_group_IT_number"
-        )
-
-        assert value == "62"
-
-    def test_missing_key_returns_none_and_warns(self, caplog):
-        reader = RamanReader()
-        reader.attrs = {}
-        reader.missing_meta_data = {}
-
-        value = reader.get_attr("/ENTRY[entry]/SAMPLE[sample]/foo", "foo")
-
-        assert value is None
-        assert "No axis name corresponding to the path foo" in caplog.text
+def test_unused_values_are_written_as_text():
+    """The unused values are written as text, as they are in the file."""
+    template = read(ROD_FILE)
+    assert template[f"{UNUSED_ROD}/_raman_measurement.range_min"] == "50.000"
 
 
-class TestGetData:
-    def test_resolves_from_data(self):
-        reader = RamanReader()
-        reader.data = {"data/x_values": [1.0, 2.0]}
+def test_eln_values_are_found_by_instance_names():
+    """
+    A bare @eln finds the ELN value with the same instance names.
 
-        value = reader.get_data(
-            "/ENTRY[entry]/DATA[data]/AXISNAME[x_values]", "data/x_values"
-        )
-
-        assert value == [1.0, 2.0]
-
-    def test_does_not_touch_missing_meta_data(self):
-        reader = RamanReader()
-        reader.data = {"data/x_values": [1.0]}
-        reader.missing_meta_data = {"data/x_values": "unrelated attrs entry"}
-
-        reader.get_data("/ENTRY[entry]/DATA[data]/AXISNAME[x_values]", "data/x_values")
-
-        # get_data must never consume missing_meta_data - only get_attr does.
-        assert "data/x_values" in reader.missing_meta_data
+    The config key .../detector_TYPE[detector_ccd]/detector_channel_type
+    finds instrument/detector_ccd/detector_channel_type in the ELN file.
+    """
+    template = read(WITEC_FILE, WITEC_ELN)
+    key = (
+        "/ENTRY[entry]/INSTRUMENT[instrument]/detector_TYPE[detector_ccd]"
+        "/detector_channel_type"
+    )
+    assert template[key] == "multichannel"
 
 
-class TestHandleFileSkipsOnMismatch:
-    def test_handle_rod_file_skips_a_non_matching_file(self, tmp_path):
-        bogus = tmp_path / "not_a_rod_file.rod"
-        bogus.write_text("this is not a CIF file\n")
-        reader = RamanReader()
+def test_witec_raman_shift_axis_is_written():
+    """The Raman shift axis is calculated from the ELN laser wavelength."""
+    template = read(WITEC_FILE, WITEC_ELN)
+    axis = template["/ENTRY[entry]/DATA[data]/AXISNAME[x_values_raman]"]
+    assert len(axis) == len(template["/ENTRY[entry]/DATA[data]/AXISNAME[x_values]"])
 
-        result = reader.handle_rod_file(str(bogus))
 
-        assert result == {}
-        assert reader._active_parser is None
-        assert reader.attrs == {}
+def test_two_data_files_are_an_error():
+    """One conversion reads one data file, so a second one is an error."""
+    with pytest.raises(ValueError, match="more than one file"):
+        read(ROD_FILE, WITEC_FILE, WITEC_ELN)
 
-    def test_handle_txt_file_skips_a_non_matching_file(self, tmp_path):
-        bogus = tmp_path / "not_a_witec_file.txt"
-        bogus.write_text("just some random text\n")
-        reader = RamanReader()
 
-        result = reader.handle_txt_file(str(bogus))
+def test_unknown_text_file_is_an_error(tmp_path):
+    """A .txt file that is not a WITec export stops the conversion."""
+    notes = tmp_path / "notes.txt"
+    notes.write_text("just some random text\n", encoding="utf-8")
+    with pytest.raises(UnsupportedFileError):
+        read(ROD_FILE, notes)
 
-        assert result == {}
-        assert reader._active_parser is None
-        assert reader.attrs == {}
 
-    def test_handle_rod_file_parses_a_matching_file(self):
-        reader = RamanReader()
+def test_unknown_text_file_can_be_skipped(tmp_path, caplog):
+    """With skip_unsupported, the unknown file is skipped with a warning."""
+    notes = tmp_path / "notes.txt"
+    notes.write_text("just some random text\n", encoding="utf-8")
+    template = read(ROD_FILE, notes, skip_unsupported=True)
+    assert template["/ENTRY[entry]/identifierNAME[identifier_entry]"] == "1000679"
+    assert "Ignoring file" in caplog.text
 
-        result = reader.handle_rod_file(str(ROD_FIXTURE))
 
-        assert result == {}
-        assert reader._active_parser is not None
-        assert reader.attrs
-
-    def test_handle_txt_file_parses_a_matching_file(self):
-        reader = RamanReader()
-
-        result = reader.handle_txt_file(str(WITEC_FIXTURE))
-
-        assert result == {}
-        assert reader._active_parser is not None
-        assert reader.data
+def test_upper_case_extension_is_read(tmp_path):
+    """A file named .ROD is read like a .rod file."""
+    upper = tmp_path / "record.ROD"
+    shutil.copy(ROD_FILE, upper)
+    template = read(upper)
+    assert template["/ENTRY[entry]/identifierNAME[identifier_entry]"] == "1000679"

@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pynxtools.testing.config_check import assert_valid_config
 
 import pynxtools_raman
 from pynxtools_raman.reader import RamanReader
@@ -75,3 +76,11 @@ def test_config_files_are_found():
 def test_config_file_is_valid_json(config_file):
     with open(config_file, encoding="utf-8") as file:
         json.load(file)
+
+
+@pytest.mark.parametrize("config_file", CONFIG_FILES, ids=lambda path: path.name)
+def test_config_file_fits_nxraman(config_file):
+    """Every config key is a valid NXraman path, and every @ prefix is known."""
+    assert_valid_config(
+        config_file, "NXraman", ignore_undocumented=True, reader="raman"
+    )

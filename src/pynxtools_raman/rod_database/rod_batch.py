@@ -33,7 +33,6 @@ from pathlib import Path
 import click
 from pynxtools.dataconverter.convert import convert
 
-from pynxtools_raman.parsers.rod import RodParser
 from pynxtools_raman.rod_database import DEFAULT_ROD_BATCH_DIR
 from pynxtools_raman.rod_database.nomad_upload_metadata import (
     write_nomad_json,
@@ -111,8 +110,6 @@ def convert_rod_files(input_dir: Path, output_dir: Path | None = None) -> list[P
     for rod_file in sorted(input_dir.glob("*.rod")):
         output_file = output_dir / f"{rod_file.stem}.nxs"
         try:
-            if not RodParser.is_mainfile(rod_file):
-                raise ValueError(f"{rod_file} does not look like a ROD .rod file.")
             convert(
                 input_file=(str(rod_file),),
                 reader="raman",

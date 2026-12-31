@@ -20,6 +20,7 @@
 from pathlib import Path
 
 import pytest
+from pynxtools.dataconverter.readers.parsers.probe import FileProbe
 
 from pynxtools_raman.parsers.rod import (
     RodParser,
@@ -220,81 +221,89 @@ class TestBuildCitationFields:
         assert "119" in fields["rod_citation_publication_description"]
 
 
-class TestRodParserMatchesFile:
-    def test_matches_real_rod_fixture(self):
-        assert RodParser.is_mainfile(ROD_FIXTURE) is True
-
-    def test_does_not_match_witec_fixture(self):
-        assert RodParser.is_mainfile(WITEC_FIXTURE) is False
-
-    def test_does_not_match_nonexistent_file(self, tmp_path):
-        assert RodParser.is_mainfile(tmp_path / "does_not_exist.rod") is False
+def rod_entry(file: Path = ROD_FIXTURE):
+    """Read a .rod file with RodParser and return its one entry."""
+    parser = RodParser()
+    parser.parse(FileProbe.from_path(file))
+    return parser.data["entry"]
 
 
-class TestPostProcessRod:
-    """RodParser.post_process, exercised directly against a parser instance
-    with attrs/unused_attrs set up by hand rather than via a real .rod file.
+@pytest.mark.parametrize(
+    "file, accepted",
+    [
+        pytest.param(ROD_FIXTURE, True, id="rod-file"),
+        pytest.param(WITEC_FIXTURE, False, id="witec-file"),
+    ],
+)
+def test_rod_parser_accepts_only_rod_files(file, accepted):
+    """RodParser accepts the .rod example and turns down the WITec example."""
+    assert bool(RodParser.match(FileProbe.from_path(file))) is accepted
+
+
+def test_rod_parser_rejects_a_rod_file_that_is_not_cif(tmp_path):
+    """A .rod file without a data_ line is not read, and the reason says why."""
+    file = tmp_path / "not_cif.rod"
+    file.write_text("this is not a CIF file\n", encoding="utf-8")
+    result = RodParser.match(FileProbe.from_path(file))
+    assert not result
+    assert "expected format" in result.reason
+
+
+def test_spectrum_goes_to_data_and_the_rest_to_metadata():
+    """The two spectrum arrays are data; the other CIF values are metadata."""
+    entry = rod_entry()
+    assert set(entry.data) == {
+        "_raman_spectrum.intensity",
+        "_raman_spectrum.raman_shift",
+    }
+    assert entry.data["_raman_spectrum.intensity"].dtype == float
+    assert entry.metadata["_rod_database.code"] == "1000679"
+    assert "_raman_spectrum.intensity" not in entry.metadata
+
+
+def test_rod_id_stays_text():
+    """The ROD id is not turned into a number, so it is written as 1000679."""
+    assert rod_entry().get_metadata("_rod_database.code") == "1000679"
+
+
+def test_resolution_and_grating_are_added():
+    """The resolution in 1/cm becomes a resolution in nm, the groove density a period."""
+    metadata = rod_entry().metadata
+    assert metadata["wavelength_resolution/physical_quantity"] == "wavelength"
+    assert metadata["wavelength_resolution/resolution"] == pytest.approx(0.0238144)
+    assert metadata["wavelength_resolution/resolution/@units"] == "nm"
+    assert metadata["grating/period"] == pytest.approx(1 / 1200)
+
+
+@pytest.mark.parametrize(
+    "key, unused",
+    [
+        pytest.param("_rod_data_source.file", True, id="file-key-not-used-yet"),
+        pytest.param("_publ_author_name", False, id="used-for-citation"),
+        pytest.param("_raman_measurement_device.resolution", False, id="used-for-nm"),
+        pytest.param("rod_citation_rod_url", False, id="made-by-the-parser"),
+        pytest.param("wavelength_resolution/resolution", False, id="made-too"),
+    ],
+)
+def test_only_file_keys_that_are_not_used_count_as_unused(key, unused):
     """
+    Only keys of the file that the parser did not use itself start as unused.
 
-    def _parser_with_attrs(self, **attrs) -> RodParser:
-        parser = RodParser()
-        parser.attrs = dict(attrs)
-        parser.unused_attrs = dict(attrs)
-        return parser
+    The reader writes these keys into the group unused_rod_keys, unless the
+    config file uses them.
+    """
+    assert (key in rod_entry().unused_metadata) is unused
 
-    def test_wavelength_and_resolution_are_converted_to_nm(self):
-        parser = self._parser_with_attrs(
-            **{
-                "_raman_measurement_device.excitation_laser_wavelength": "488",
-                "_raman_measurement_device.resolution": "1",
-            }
-        )
 
-        parser.post_process(eln_data={})
-
-        assert (
-            parser.attrs[
-                "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/physical_quantity"
-            ]
-            == "wavelength"
-        )
-        assert parser.attrs[
-            "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/resolution"
-        ] == pytest.approx(0.0238144)
-        assert (
-            parser.attrs[
-                "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/resolution/@units"
-            ]
-            == "nm"
-        )
-        assert "_raman_measurement_device.resolution" not in parser.unused_attrs
-
-    def test_diffraction_grating_is_converted_to_period(self):
-        parser = self._parser_with_attrs(
-            **{
-                "_raman_measurement_device.excitation_laser_wavelength": "488",
-                "_raman_measurement_device.resolution": "1",
-                "_raman_measurement_device.diffraction_grating": "1200",
-            }
-        )
-
-        parser.post_process(eln_data={})
-
-        assert parser.attrs[
-            "/ENTRY[entry]/INSTRUMENT[instrument]/MONOCHROMATOR[monochromator]/GRATING[grating]/period"
-        ] == pytest.approx(1 / 1200)
-
-    def test_no_diffraction_grating_key_added_when_absent(self):
-        parser = self._parser_with_attrs(
-            **{
-                "_raman_measurement_device.excitation_laser_wavelength": "488",
-                "_raman_measurement_device.resolution": "1",
-            }
-        )
-
-        parser.post_process(eln_data={})
-
-        assert (
-            "/ENTRY[entry]/INSTRUMENT[instrument]/MONOCHROMATOR[monochromator]/GRATING[grating]/period"
-            not in parser.attrs
-        )
+def test_theoretical_spectrum_gives_no_entry(tmp_path, caplog):
+    """A .rod file with a theoretical spectrum is skipped with a warning."""
+    text = ROD_FIXTURE.read_text(encoding="utf-8")
+    text = text.replace(
+        "_raman_spectrum.intensity", "_raman_theoretical_spectrum.intensity"
+    )
+    file = tmp_path / "theoretical.rod"
+    file.write_text(text, encoding="utf-8")
+    parser = RodParser()
+    parser.parse(FileProbe.from_path(file))
+    assert parser.data == {}
+    assert "Theoretical Raman data .rod file found" in caplog.text

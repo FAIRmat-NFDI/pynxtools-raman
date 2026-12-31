@@ -15,13 +15,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-import copy
 import logging
 import re
 from pathlib import Path
 from typing import Any
 
 import gemmi  # for cif file handling
+import numpy as np
+from pynxtools.dataconverter.readers.parsers.parsed_data import ParsedData
+from pynxtools.dataconverter.readers.parsers.probe import FileProbe
 
 from pynxtools_raman.parsers.base import _RamanParser
 
@@ -46,36 +48,46 @@ ROD_RECORD_URL_TEMPLATE = "https://solsa.crystallography.net/rod/{code}.html"
 # scalar attribute of the measurement, not measurement data itself.
 ROD_SPECTRUM_DATA_KEYS = ("_raman_spectrum.intensity", "_raman_spectrum.raman_shift")
 
+# The publication keys that go into the citation of the paper.
+ROD_CITATION_KEYS = (
+    "_publ_author_name",
+    "_publ_section_title",
+    "_journal_name_full",
+    "_journal_volume",
+    "_journal_page_first",
+    "_journal_page_last",
+    "_journal_year",
+)
+
 
 class RodParser(_RamanParser):
     """
-    Parses .rod files (CIF-formatted records from the Raman Open Database)
-    via "get_cif_file_content" / "extract_keys_and_values_from_cif", then
-    splits the result into scalar metadata (self.attrs) and the measured
-    spectrum arrays (self.data).
+    Reads .rod files, the CIF records of the Raman Open Database.
+
+    "get_cif_file_content" and "extract_keys_and_values_from_cif" read all
+    CIF keys. The measured spectrum goes into ``data``, all other values
+    into ``metadata``.
     """
 
     supported_file_extensions = (".rod",)
+    supported_vendor = "Raman Open Database"
     config_file = "config_file_rod.json"
     unused_attrs_group_name = "unused_rod_keys"
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self) -> None:
+        """Start without any CIF content; parse reads it."""
         super().__init__()
-        self.cif_doc = None
-        self.cif_block = None
-        self.lines = []
+        self.cif_doc: Any = None
+        self.cif_block: Any = None
+        self.lines: list[str] = []
 
-    def matches_file(self, file: Path) -> bool:
-        """A .rod file is a CIF file, and every CIF file must declare a
-        single data block near the top via a `data_<name>` line."""
-        try:
-            with open(file, encoding="utf-8") as rod_file:
-                for _, line in zip(range(50), rod_file):
-                    if line.startswith("data_"):
-                        return True
-        except OSError:
+    @classmethod
+    def matches_file(cls, probe: FileProbe) -> bool:
+        """A .rod file is a CIF file, which has a `data_<name>` line in its first 50 lines."""
+        if probe.text_head is None:
             return False
-        return False
+        lines = probe.text_head.splitlines()[:50]
+        return any(line.startswith("data_") for line in lines)
 
     def _read_lines(self, file: str | Path):
         """
@@ -223,74 +235,71 @@ class RodParser(_RamanParser):
 
         return cif_dict_key_value_pair_dict
 
-    def _parse(self, file: Path, **kwargs) -> None:
-        self.get_cif_file_content(file)
-        cif_fields = self.extract_keys_and_values_from_cif()
+    def _parse(self, probe: FileProbe, **options: Any) -> dict[str, ParsedData]:
+        """
+        Read the .rod file into the entry ``entry``.
 
-        # the measured spectrum itself -> self.data; everything else -> self.attrs
-        self.data = {
-            key: cif_fields.pop(key)
+        A file with a theoretical spectrum instead of a measured one gives
+        no entry, and a warning says so.
+        """
+        self.get_cif_file_content(probe.path)
+        cif_fields = self.extract_keys_and_values_from_cif()
+        if cif_fields.get("_raman_theoretical_spectrum.intensity"):
+            logger.warning(
+                "Theoretical Raman data .rod file found. File parsing aborted."
+            )
+            return {}
+
+        # the measured spectrum itself -> data; everything else -> metadata
+        data = {
+            key: np.array(cif_fields.pop(key))
             for key in ROD_SPECTRUM_DATA_KEYS
             if key in cif_fields
         }
-        self.attrs = cif_fields
-
         # replace the [ and ] to avoid conflicts in processing with pynxtools NXclass assignments
-        self.attrs = {
+        attrs = {
             key.replace("_[local]_", "_local_"): value
-            for key, value in self.attrs.items()
+            for key, value in cif_fields.items()
         }
+        # The keys of the file. The ones that the parser uses itself are
+        # added to "used", so they are not written to the unused group.
+        file_keys = set(attrs)
+        used = set(ROD_CITATION_KEYS)
 
-        self.unused_attrs = copy.deepcopy(self.attrs)
+        attrs.update(build_citation_fields(attrs))
 
-        self.attrs.update(build_citation_fields(self.attrs))
-        for consumed_key in (
-            "_publ_author_name",
-            "_publ_section_title",
-            "_journal_name_full",
-            "_journal_volume",
-            "_journal_page_first",
-            "_journal_page_last",
-            "_journal_year",
-        ):
-            self.unused_attrs.pop(consumed_key, None)
+        if attrs.get("_cod_database_code") is not None:
+            attrs["COD_service_name"] = "Crystallography Open Database"
+            used.add("_cod_database_code")
 
-        if self.attrs.get("_cod_database_code") is not None or "":
-            self.attrs["COD_service_name"] = "Crystallography Open Database"
-            del self.unused_attrs["_cod_database_code"]
-
-        if self.attrs.get("_cell_length_a") is not None or "":
+        if attrs.get("_cell_length_a") is not None:
             # transform 9.40(3) to 9.40
-            length_a = re.sub(r"\(\d+\)", "", self.attrs.get("_cell_length_a"))
-            length_b = re.sub(r"\(\d+\)", "", self.attrs.get("_cell_length_b"))
-            length_c = re.sub(r"\(\d+\)", "", self.attrs.get("_cell_length_c"))
-            self.attrs["rod_unit_cell_length_abc"] = [
+            length_a = re.sub(r"\(\d+\)", "", attrs["_cell_length_a"])
+            length_b = re.sub(r"\(\d+\)", "", attrs["_cell_length_b"])
+            length_c = re.sub(r"\(\d+\)", "", attrs["_cell_length_c"])
+            attrs["rod_unit_cell_length_abc"] = [
                 float(length_a),
                 float(length_b),
                 float(length_c),
             ]
-            del self.unused_attrs["_cell_length_a"]
-            del self.unused_attrs["_cell_length_b"]
-            del self.unused_attrs["_cell_length_c"]
-        if self.attrs.get("_cell_angle_alpha") is not None or "":
+            used.update(("_cell_length_a", "_cell_length_b", "_cell_length_c"))
+        if attrs.get("_cell_angle_alpha") is not None:
             # transform 9.40(3) to 9.40
-            angle_alpha = re.sub(r"\(\d+\)", "", self.attrs.get("_cell_angle_alpha"))
-            angle_beta = re.sub(r"\(\d+\)", "", self.attrs.get("_cell_angle_beta"))
-            angle_gamma = re.sub(r"\(\d+\)", "", self.attrs.get("_cell_angle_gamma"))
-            self.attrs["rod_unit_cell_angles_alphabetagamma"] = [
+            angle_alpha = re.sub(r"\(\d+\)", "", attrs["_cell_angle_alpha"])
+            angle_beta = re.sub(r"\(\d+\)", "", attrs["_cell_angle_beta"])
+            angle_gamma = re.sub(r"\(\d+\)", "", attrs["_cell_angle_gamma"])
+            attrs["rod_unit_cell_angles_alphabetagamma"] = [
                 float(angle_alpha),
                 float(angle_beta),
                 float(angle_gamma),
             ]
-            del self.unused_attrs["_cell_angle_alpha"]
-            del self.unused_attrs["_cell_angle_beta"]
-            del self.unused_attrs["_cell_angle_gamma"]
+            used.update(("_cell_angle_alpha", "_cell_angle_beta", "_cell_angle_gamma"))
 
         # This changes all uppercase string elements to lowercase string elements for the given key, within a given key value pair
         key_to_make_value_lower_case = "_raman_measurement.environment"
-        environment_name_str = self.attrs.get(key_to_make_value_lower_case)
+        environment_name_str = attrs.get(key_to_make_value_lower_case)
         if environment_name_str is not None:
-            self.attrs[key_to_make_value_lower_case] = environment_name_str.lower()
+            attrs[key_to_make_value_lower_case] = environment_name_str.lower()
 
         # The ROD date (_raman_measurement.datetime_initiated) is a plain date
         # like 2011-09-07, without a time or a time zone. It is kept as it is
@@ -298,57 +307,76 @@ class RodParser(_RamanParser):
 
         # remove capitalization
         objective_type_key = "_raman_measurement_device.optics_type"
-        objective_type_str = self.attrs.get(objective_type_key)
+        objective_type_str = attrs.get(objective_type_key)
         if objective_type_str is not None:
-            self.attrs[objective_type_key] = objective_type_str.lower()
+            attrs[objective_type_key] = objective_type_str.lower()
             # set a valid raman NXDL value, but only if it matches one of the correct ones:
             objective_type_list = ["objective", "lens", "glass fiber", "none"]
-            if self.attrs.get(objective_type_key) not in objective_type_list:
-                self.attrs[objective_type_key] = "other"
+            if attrs.get(objective_type_key) not in objective_type_list:
+                attrs[objective_type_key] = "other"
+
+        if add_wavelength_resolution(attrs):
+            used.add("_raman_measurement_device.resolution")
+        add_grating_period(attrs)
+
+        entry = ParsedData(data=data, metadata=attrs)
+        # Values that the parser made itself count as used, too.
+        entry.mark_metadata_used(used | (set(attrs) - file_keys))
+        return {"entry": entry}
 
     def post_process(self, eln_data: dict[str, Any]) -> None:
-        date = self.attrs.get("_raman_measurement.datetime_initiated")
-        if date is not None and not eln_data.get("/ENTRY[entry]/start_time"):
-            logger.warning(
-                f"The ROD date {date!r} has no time or time zone, so start_time "
-                "is written as a date only. Give start_time in an ELN file to "
-                "set the full time."
-            )
-        wavelength_nm = float(
-            self.attrs.get("_raman_measurement_device.excitation_laser_wavelength")
+        """
+        Warn if start_time is only a date.
+
+        The ROD date has no time and no time zone. A start_time in the ELN
+        file wins over it, so there is no warning then.
+        """
+        has_eln_start_time = eln_data.get("/ENTRY[entry]/start_time") or eln_data.get(
+            "/ENTRY/start_time"
         )
-        resolution_inverse_cm = float(
-            self.attrs.get("_raman_measurement_device.resolution")
-        )
+        for entry in self.data.values():
+            date = entry.metadata.get("_raman_measurement.datetime_initiated")
+            if date is not None and not has_eln_start_time:
+                logger.warning(
+                    f"The ROD date {date!r} has no time or time zone, so start_time "
+                    "is written as a date only. Give start_time in an ELN file to "
+                    "set the full time."
+                )
 
-        if wavelength_nm is not None and resolution_inverse_cm is not None:
-            # assume the resolution is referred to the resolution at the laser wavelength
-            wavelength_inverse_cm = 1e7 / wavelength_nm
-            resolution_nm = (
-                resolution_inverse_cm / wavelength_inverse_cm * wavelength_nm
-            )
 
-            # update the data dictionary
-            self.attrs[
-                "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/physical_quantity"
-            ] = "wavelength"
-            self.attrs[
-                "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/resolution"
-            ] = resolution_nm
-            self.attrs[
-                "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/resolution/@units"
-            ] = "nm"
-            # remove this key from original input data
-            del self.unused_attrs["_raman_measurement_device.resolution"]
+def add_wavelength_resolution(attrs: dict[str, Any]) -> bool:
+    """
+    Add the spectral resolution as a wavelength resolution in nm.
 
-        diffraction_grating = self.attrs.get(
-            "_raman_measurement_device.diffraction_grating"
-        )
+    ROD gives the resolution in 1/cm. It is taken to be the resolution at the
+    laser wavelength. Returns True if the resolution was added, and False if
+    the file has no laser wavelength or no resolution.
+    """
+    wavelength = attrs.get("_raman_measurement_device.excitation_laser_wavelength")
+    resolution = attrs.get("_raman_measurement_device.resolution")
+    if wavelength is None or resolution is None:
+        return False
+    wavelength_nm = float(wavelength)
+    resolution_inverse_cm = float(resolution)
+    wavelength_inverse_cm = 1e7 / wavelength_nm
+    attrs["wavelength_resolution/physical_quantity"] = "wavelength"
+    attrs["wavelength_resolution/resolution"] = (
+        resolution_inverse_cm / wavelength_inverse_cm * wavelength_nm
+    )
+    attrs["wavelength_resolution/resolution/@units"] = "nm"
+    return True
 
-        if diffraction_grating is not None:
-            self.attrs[
-                "/ENTRY[entry]/INSTRUMENT[instrument]/MONOCHROMATOR[monochromator]/GRATING[grating]/period"
-            ] = 1 / float(diffraction_grating)
+
+def add_grating_period(attrs: dict[str, Any]) -> None:
+    """
+    Add the period of the diffraction grating.
+
+    ROD gives the groove density in lines per mm, so the period in mm is
+    1 / groove density. Nothing is added if the file has no grating.
+    """
+    diffraction_grating = attrs.get("_raman_measurement_device.diffraction_grating")
+    if diffraction_grating is not None:
+        attrs["grating/period"] = 1 / float(diffraction_grating)
 
 
 def _strip_cif_quotes(value: str) -> str:

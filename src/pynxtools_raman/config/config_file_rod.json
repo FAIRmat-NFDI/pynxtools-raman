@@ -22,7 +22,7 @@
   "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/resolution": "@attrs:wavelength_resolution/resolution",
   "/ENTRY[entry]/INSTRUMENT[instrument]/wavelength_resolution/resolution/@units": "@attrs:wavelength_resolution/resolution/@units",
   "/ENTRY[entry]/SAMPLE[sample]/name": "['@attrs:_chemical_name_mineral','@attrs:_chemical_name_systematic']",
-  "/ENTRY[entry]/SAMPLE[sample]/physical_form": "@attrs:_[local]_chemical_compound_state",
+  "/ENTRY[entry]/SAMPLE[sample]/physical_form": "@attrs:_local_chemical_compound_state",
   "/ENTRY[entry]/SAMPLE[sample]/chemical_formula": "['@attrs:_cod_original_formula_sum','@attrs:_chemical_formula_sum','@attrs:_chemical_formula_structural']",
   "/ENTRY[entry]/SAMPLE[sample]/ENVIRONMENT[medium]/sample_medium": "@attrs:_raman_measurement.environment",
   "/ENTRY[entry]/SAMPLE[sample]/temperature_env/temperature_sensor/measurement": "temperature",

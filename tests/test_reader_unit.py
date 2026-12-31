@@ -118,3 +118,15 @@ def test_upper_case_extension_is_read(tmp_path):
     shutil.copy(ROD_FILE, upper)
     template = read(upper)
     assert template["/ENTRY[entry]/identifierNAME[identifier_entry]"] == "1000679"
+
+
+def test_physical_form_is_written():
+    """
+    The ROD key _[local]_chemical_compound_state gives the physical form.
+
+    The parser renames it to _local_chemical_compound_state, so the config
+    file must use that name. Then the key is no longer in the unused group.
+    """
+    template = read(ROD_FILE)
+    assert template["/ENTRY[entry]/SAMPLE[sample]/physical_form"] == "powder"
+    assert template.get(f"{UNUSED_ROD}/_local_chemical_compound_state") is None
